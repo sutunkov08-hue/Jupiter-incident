@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Jupiter Incident — Ключи-мутанты</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}
+  canvas{display:block;margin:0 auto;cursor:crosshair}
+</style>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+<canvas id="game" width="960" height="600"></canvas>
+<script>
+const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const GROUND_Y = H - 56;   // поверхность пола — ступни стоят здесь
+const GRAV = 0.5;
+
+// ---------- состояние ----------
+let state = 'menu'; // menu | net | lobby | prep | fight | shop | over
+let mode = 'single';       // single | local2 | host | client
+let prepLeft = 30;
+let score = 0, kills = 0, currency = 0, shake = 0;
+let waveN = 0, waveSpawnsLeft = 0, spawnTimer = 0;
+let maxPlayers = 2;        // выбор количества игроков для сетевой комнаты
+
+let players = [];
+let bullets = [], keysArr = [], particles = [], stars = [], bgKeys = [], netFx = [], fxId = 0;
+
+for (let i=0;i<140;i++) stars.push({x:Math.random()*W,y:Math.random()*H,s:Math.random()*1.6+0.3,tw:Math.random()*Math.PI*2});
+
+function makePlayer(idx, x){
+  return { idx, x, y:GROUND_Y, vy:0, r:18, hp:100, maxhp:100, speed:3.6,
+    aim:0, face:1, hurt:0, onGround:true, walkT:0, cd:0, remote:false };
+}
+
+// ---------- оружие и улучшения (общие на команду) ----------
+const weapons = {
+  auto:    { name:'АВТОМАТ',  rate:45, dmg:10, pellets:1, spread:0    },
+  shotgun: { name:'ДРОБОВИК', rate:85, dmg:8,  pellets:4, spread:0.16 },
+  minigun: { name:'ПУЛЕМЁТ',  rate:16, dmg:7,  pellets:1, spread:0.07 }
+};
+let owned = { auto:true, shotgun:false, minigun:false };
+let cur = 'auto';
+let upg = { dmg:0, rate:0 };
+function stats(){
+  return {
+    rate: Math.max(8, weapons[cur].rate * (1 - upg.rate*0.12)),
+    dmg: weapons[cur].dmg + upg.dmg*5,
+    pellets: weapons[cur].pellets,
+    spread: weapons[cur].spread
+  };
+}
+
+// ---------- ввод ----------
+const keysDown = {};
+let mouse = { x: W/2, y: H/2, down: false };
+let shopButtons = [], menuButtons = [], netButtons = [], lobbyButtons = [];
+
+addEventListener('keydown', e=>{ keysDown[e.code]=true; if(e.code==='Space') e.preventDefault(); });
+addEventListener('keyup', e=>{ keysDown[e.code]=false; });
+cv.addEventListener('mousemove', e=>{
+  const r=cv.getBoundingClientRect();
+  mouse.x=(e.clientX-r.left)*(W/r.width); mouse.y=(e.clientY-r.top)*(H/r.height);
+});
+cv.addEventListener('mousedown', ()=>{
+  if(state==='menu'){ clickIn(menuButtons); return; }
+  if(state==='net'){ clickIn(netButtons); return; }
+  if(state==='lobby'){ if(isHost()) clickIn(lobbyButtons); return; }
+  if(state==='over'){ if(mode!=='client'){ state='menu'; netDisconnect(); } return; }
+  if(state==='shop'){ if(mode==='client'){ clickIn(shopButtons); } else clickIn(shopButtons); return; }
+  mouse.down=true;
+});
+addEventListener('mouseup', ()=>{ mouse.down=false; });
+
+function clickIn(btns){
+  for(const b of btns){
+    if(b.enabled!==false && mouse.x>=b.x&&mouse.x<=b.x+b.w&&mouse.y>=b.y&&mouse.y<=b.y+b.h){
+      b.act(); if(b.snd!==false) beep(500,.08,'sine',.04);
+      return;
+    }
+  }
+}
+
+// локальное управление (P1 — мышь; в одиночном ещё и стрелки)
+const localControls = [
+  { left:()=>keysDown['KeyA']||(mode==='single'&&keysDown['ArrowLeft']),
+    right:()=>keysDown['KeyD']||(mode==='single'&&keysDown['ArrowRight']),
+    jump:()=>keysDown['KeyW']||keysDown['Space'],
+    fire:()=>mouse.down },
+  { left:()=>keysDown['ArrowLeft'], right:()=>keysDown['ArrowRight'],
+    jump:()=>keysDown['ArrowUp'], fire:()=>keysDown['KeyL'] }
+];
+
+// ---------- ОНЛАЙН (PeerJS: публичный signaling-сервер, трафик P2P) ----------
+const net = { peer:null, conns:[], seat:0, code:'', ready:false, error:'', status:'' };
+function isHost(){ return mode==='host'; }
+function isOnline(){ return mode==='host'||mode==='client'; }
+
+function netDisconnect(){
+  try{ if(net.peer){ net.peer.destroy(); } }catch(e){}
+  net.peer=null; net.conns=[]; net.ready=false; net.error='';
+}
+
+function makeCode(){
+  const abc='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let c='';
+  for(let i=0;i<4;i++) c+=abc[Math.floor(Math.random()*abc.length)];
+  return c;
+}
+const peerId = code => 'jup-incident-' + code;
+
+function hostRoom(count){
+  maxPlayers = count;
+  netDisconnect();
+  mode='host'; net.code = makeCode(); net.status='Подключение к серверу...';
+  if(typeof Peer === 'undefined'){ net.error='Нет интернета: серверная библиотека (PeerJS) не загрузилась.'; state='net'; return; }
+  net.peer = new Peer(peerId(net.code));
+  net.peer.on('open', ()=>{
+    net.ready=true; net.status='Сервер комнаты активен.';
+    players=[ makePlayer(0, W/2-120) ];
+    state='lobby';
+  });
+  net.peer.on('connection', conn=>{
+    conn.on('open', ()=>{
+      if(players.length >= maxPlayers || state!=='lobby'){ conn.send({t:'full'}); setTimeout(()=>conn.close(),300); return; }
+      const seat = players.length;
+      players.push(makePlayer(seat, W/2-120+seat*120));
+      players[seat].remote = true;
+      net.conns.push({seat, conn});
+      conn.send({t:'welcome', seat, code:net.code, maxp:maxPlayers});
+      beep(700,.1,'sine',.05);
+    });
+    conn.on('data', d=>onClientData(seatOf(conn), d));
+    conn.on('close', ()=>{ const s=seatOf(conn); if(s>0){ players=players.filter(p=>p.idx!==s); net.conns=net.conns.filter(c=>c.conn!==conn); } });
+  });
+  net.peer.on('error', e=>{ net.error='Ошибка сервера: '+e.type; state='net'; });
+}
+function seatOf(conn){ const c=net.conns.find(c=>c.conn===conn); return c?c.seat:-1; }
+
+function onClientData(seat, d){
+  if(seat<0 || !players[seat]) return;
+  const p = players[seat];
+  if(d.t==='p'){ // позиция/прицел/огонь клиента (клиент авторитетен по своему движению)
+    p.x=clamp(d.x,30,W-30); p.y=d.y; p.face=d.f; p.aim=d.a; p.walkT=d.w; p.onGround=!!d.g;
+    p.firing = !!d.fir;
+  } else if(d.t==='buy'){ buyItem(d.id); }
+}
+
+function joinRoom(){
+  const code = (prompt('Введите код комнаты (4 буквы/цифры):','')||'').trim().toUpperCase();
+  if(!code) return;
+  netDisconnect();
+  mode='client'; net.code=code; net.status='Подключение к комнате '+code+'...';
+  if(typeof Peer === 'undefined'){ net.error='Нет интернета: серверная библиотека (PeerJS) не загрузилась.'; state='net'; return; }
+  net.peer = new Peer();
+  net.peer.on('open', ()=>{
+    const conn = net.peer.connect(peerId(code), {reliable:false});
+    net.conns=[{seat:-1, conn}];
+    conn.on('open', ()=>{ conn.send({t:'hi'}); });
+    conn.on('data', d=>{
+      if(d.t==='welcome'){ net.seat=d.seat; net.ready=true; players=[makePlayer(d.seat, W/2-120+d.seat*120)]; state='lobby'; net.status='Вы в комнате '+code; }
+      else if(d.t==='full'){ net.error='Комната заполнена.'; state='net'; }
+      else if(d.t==='s'){ lastSnap = d; applyFx(d.fx||[]); }
+    });
+    conn.on('close', ()=>{ if(state!=='menu'){ net.error='Соединение с хостом потеряно.'; state='net'; } });
+  });
+  net.peer.on('error', e=>{ net.error = e.type==='peer-unavailable' ? 'Комната '+code+' не найдена.' : 'Ошибка сети: '+e.type; state='net'; });
+}
+
+let lastSnap = null;
+let sendAcc = 0;
+function clientSendInput(){
+  if(mode!=='client' || !net.ready || !net.conns[0]) return;
+  const p = players[net.seat]; if(!p) return;
+  const c = localControls[0];
+  let mx=0; if(c.left())mx--; if(c.right())mx++;
+  net.conns[0].conn.send({t:'p', x:Math.round(p.x), y:Math.round(p.y), f:p.face,
+    a:+p.aim.toFixed(2), w:+p.walkT.toFixed(1), g:p.onGround?1:0, fir:c.fire()?1:0});
+}
+function clientBuy(id){ if(mode==='client'&&net.conns[0]) net.conns[0].conn.send({t:'buy', id}); }
+
+// хост рассылает состояние ~20 раз/с
+let snapAcc = 0;
+function hostBroadcast(){
+  if(mode!=='host') return;
+  const snap = { t:'s', st:state, prep:prepLeft, wave:waveN, cur:currency, score, kills,
+    pl: players.map(p=>({i:p.idx,x:Math.round(p.x),y:Math.round(p.y),f:p.face,a:+p.aim.toFixed(2),w:+p.walkT.toFixed(1),g:p.onGround?1:0,h:p.hp,m:p.maxhp,c:p.cd})),
+    ks: keysArr.map(k=>({x:Math.round(k.x),y:Math.round(k.y),fl:k.falling?1:0,hp:k.hp,fz:k.flash,w:+k.wob.toFixed(2)})),
+    bl: bullets.map(b=>({x:Math.round(b.x),y:Math.round(b.y)})),
+    bg: bgKeys.map(b=>({x:Math.round(b.x),y:Math.round(b.y),r:+b.rot.toFixed(2),s:+b.s.toFixed(2),f:+b.fade.toFixed(2),l:b.life})),
+    fx: netFx.splice(0, netFx.length)
+  };
+  for(const c of net.conns){ try{ c.conn.send(snap); }catch(e){} }
+}
+
+function addFx(x,y,c){ const f={id:++fxId,x:Math.round(x),y:Math.round(y),c}; netFx.push(f); if(netFx.length>40)netFx.shift(); spawnParticles(x,y,c); }
+function spawnParticles(x,y,c){
+  for(let i=0;i<14;i++) particles.push({x,y,vx:(Math.random()-.5)*6,vy:(Math.random()-.5)*6-2,life:25,c,r:2+Math.random()*3});
+}
+function applyFx(list){
+  for(const f of list){ if(f.id>lastFxId){ lastFxId=f.id; spawnParticles(f.x,f.y,f.c); beep(120,.15,'triangle',.04);} }
+}
+let lastFxId = 0;
+
+// ---------- старт игры ----------
+function startLocalGame(m){
+  netDisconnect();
+  mode=m;
+  state='prep'; prepLeft=30; score=0; kills=0; currency=0; shake=0;
+  waveN=0; waveSpawnsLeft=0; spawnTimer=0;
+  players=[ makePlayer(0, W/2-120) ];
+  if(m==='local2') players.push(makePlayer(1, W/2+120));
+  resetRoundState();
+  beep(660,.1); beep(880,.15);
+}
+function startNetGame(){
+  state='prep'; prepLeft=30; score=0; kills=0; currency=0; shake=0;
+  waveN=0; waveSpawnsLeft=0; spawnTimer=0;
+  resetRoundState();
+  beep(660,.1); beep(880,.15);
+}
+function resetRoundState(){
+  bullets=[]; keysArr=[]; particles=[]; bgKeys=[]; netFx=[]; lastFxId=0;
+  owned={auto:true,shotgun:false,minigun:false}; cur='auto'; upg={dmg:0,rate:0};
+  for(const p of players){ p.hp=100; p.maxhp=100; p.x=W/2-120+p.idx*120; p.y=GROUND_Y; p.vy=0; p.onGround=true; p.cd=0; p.hurt=0; }
+}
+
+// ---------- ключи-мутанты ----------
+function spawnKey(side){
+  let x, y=GROUND_Y, falling=false, vy=0;
+  if(side==='left'){ x=-40; }
+  else if(side==='right'){ x=W+40; }
+  else { x=60+Math.random()*(W-120); y=-40; falling=true; }
+  keysArr.push({ x, y, vy, falling, r:22, hp:100, maxhp:100,
+    speed: 0.8 + Math.random()*0.5 + waveN*0.04,
+    wob: Math.random()*Math.PI*2, flash:0 });
+}
+
+// маленькие ключи у Юпитера (далеко, за стеклом)
+function spawnBgKey(){
+  const a = Math.random()*Math.PI*2;
+  bgKeys.push({ x:(W-160)+Math.cos(a)*235, y:(H-140)+Math.sin(a)*235,
+    vx:-1.1-Math.random()*0.9, vy:(Math.random()-.5)*0.5,
+    rot:Math.random()*6.28, vr:(Math.random()-.5)*0.08,
+    life:260, fade:0, s:0.16+Math.random()*0.12 });
+}
+
+// ---------- стрельба ----------
+function shoot(p){
+  const st = stats();
+  if(mode!=='client'){
+    for(let i=0;i<st.pellets;i++){
+      const a = p.aim + (i-(st.pellets-1)/2)*st.spread + (Math.random()-.5)*0.02;
+      bullets.push({ x:p.x+Math.cos(a)*26, y:(p.y-26)+Math.sin(a)*26, vx:Math.cos(a)*12, vy:Math.sin(a)*12, life:70 });
+    }
+    for(let i=0;i<2;i++) particles.push({
+      x:p.x+Math.cos(p.aim)*28, y:(p.y-26)+Math.sin(p.aim)*28,
+      vx:Math.cos(p.aim)*2+(Math.random()-.5), vy:Math.sin(p.aim)*2+(Math.random()-.5),
+      life:8, c:'#ffd66b', r:3 });
+  }
+  p.cd = st.rate;
+  beep(170+Math.random()*40, .05, 'sawtooth', .04);
+  shake = Math.max(shake, 2);
+}
+
+function hitKey(k, dmg){
+  k.hp -= dmg; k.flash = 4;
+  if(k.hp<=0){
+    k.dead=true; kills++; currency++; score+=100;
+    addFx(k.x, k.y-26, Math.random()<.5?'#ffcf40':'#ff5533');
+    beep(120,.2,'triangle',.06);
+  } else beep(320,.05,'square',.03);
+}
+
+// ---------- волны ----------
+function startWave(){
+  waveN++;
+  waveSpawnsLeft = 1 + waveN;   // волны растут
+  spawnTimer = 0;
+  state='fight';
+  beep(440,.12); beep(550,.2);
+}
+function spawnEvent(){
+  spawnKey('left'); spawnKey('right');          // по одному с двух сторон
+  const drops = waveN>=6 ? 2 : (waveN>=3 ? 1 : 0);
+  for(let i=0;i<drops;i++) spawnKey('drop');
+  for(let i=0;i<2+drops;i++) spawnBgKey();
+  waveSpawnsLeft--;
+}
+
+// ---------- магазин ----------
+function buyItem(id){
+  if(state!=='shop') return;
+  if(id==='shotgun'){ if(!owned.shotgun){ if(currency>=15){currency-=15;owned.shotgun=true;cur='shotgun';} } else cur='shotgun'; }
+  else if(id==='minigun'){ if(!owned.minigun){ if(currency>=30){currency-=30;owned.minigun=true;cur='minigun';} } else cur='minigun'; }
+  else if(id==='dmg'){ const c=10+upg.dmg*5; if(currency>=c){currency-=c;upg.dmg++;} }
+  else if(id==='rate'){ const c=10+upg.rate*5; if(currency>=c){currency-=c;upg.rate++;} }
+  else if(id==='repair'){ if(currency>=8 && players.some(p=>p.hp<p.maxhp)){currency-=8; for(const p of players) p.hp=Math.min(p.maxhp,p.hp+50);} }
+  else if(id==='start'){ startWave(); }
+}
+
+// ---------- обновление ----------
+function nearestKeyOf(x,y){
+  let best=null, bd=1e9;
+  for(const k of keysArr){ const d=Math.hypot(k.x-x,k.y-y); if(d<bd){bd=d;best=k;} }
+  return best;
+}
+
+function updateLocalPlayer(p){
+  if(p.hp<=0) return;
+  const c = isOnline() ? localControls[0] : localControls[p.idx];
+
+  if(c.jump() && p.onGround){ p.vy=-11; p.onGround=false; beep(300,.08,'sine',.04); }
+
+  let mx=0;
+  if(c.left())mx--;
+  if(c.right())mx++;
+  if(mx!==0 && p.onGround) p.walkT+=0.25; else p.walkT*=0.9;
+  p.x=clamp(p.x+mx*p.speed,30,W-30);
+
+  if(!p.onGround){
+    p.vy+=GRAV; p.y+=p.vy;
+    if(p.y>=GROUND_Y){ p.y=GROUND_Y; p.vy=0; p.onGround=true; }
+  }
+
+  if(p.idx===0 || isOnline()){
+    p.aim=Math.atan2(mouse.y-(p.y-26), mouse.x-p.x);
+    p.face = Math.cos(p.aim)>=0 ? 1 : -1;
+  } else {
+    if(c.fire()){ const t=nearestKeyOf(p.x,p.y); if(t) p.face=Math.sign(t.x-p.x)||p.face; }
+    p.aim = p.face===1 ? 0 : Math.PI;
+  }
+
+  if(p.cd>0)p.cd--;
+  const firing = isOnline() ? c.fire() : c.fire();
+  if(firing && state==='fight' && p.cd<=0) shoot(p);
+}
+
+function updateRemotePlayersHost(){
+  for(const p of players){
+    if(!p.remote || p.hp<=0) continue;
+    if(p.cd>0)p.cd--;
+    if(p.firing && state==='fight' && p.cd<=0) shoot(p);
+  }
+}
+
+function update(){
+  // клиент живёт состоянием хоста
+  if(mode==='client' && lastSnap){ state = lastSnap.st; }
+  if(state!=='fight' && state!=='prep') return;
+
+  if(mode==='client'){
+    // клиент: предсказывает только своего игрока, остальное присылает хост
+    const p = players[net.seat];
+    if(p) updateLocalPlayer(p);
+    if(lastSnap && players[net.seat]) players[net.seat].hp = (lastSnap.pl||[]).find(q=>q.i===net.seat)?.h ?? players[net.seat].hp;
+    return;
+  }
+
+  // хост / локальная игра
+  for(const p of players) if(!p.remote) updateLocalPlayer(p);
+  updateRemotePlayersHost();
+
+  if(state==='prep'){
+    prepLeft -= 1/60;
+    if(prepLeft<=0){ startWave(); spawnEvent(); spawnTimer=300; }
+  }
+
+  if(state==='fight'){
+    if(waveSpawnsLeft>0){
+      spawnTimer--;
+      if(spawnTimer<=0){ spawnEvent(); spawnTimer=300; } // каждые 5 сек
+    } else if(keysArr.length===0){
+      state='shop';
+      beep(700,.15,'sine',.05); beep(900,.25,'sine',.05);
+    }
+  }
+
+  // пули
+  for(const b of bullets){
+    b.x+=b.vx; b.y+=b.vy; b.life--;
+    if(state==='fight') for(const k of keysArr){
+      if(!k.dead && Math.hypot(b.x-k.x,b.y-(k.y-26))<k.r+4){
+        hitKey(k, stats().dmg); b.life=0; break;
+      }
+    }
+  }
+  bullets=bullets.filter(b=>b.life>0 && b.x>-20 && b.x<W+20 && b.y>-20 && b.y<H+20);
+
+  // ключи ходят по полу
+  for(const k of keysArr){
+    if(k.dead)continue;
+    if(k.falling){
+      k.vy+=GRAV; k.y+=k.vy;
+      if(k.y>=GROUND_Y){ k.y=GROUND_Y; k.falling=false; addFx(k.x,GROUND_Y-4,'#889'); }
+    } else {
+      let tgt=null, bd=1e9;
+      for(const p of players){ if(p.hp<=0)continue; const d=Math.abs(p.x-k.x); if(d<bd){bd=d;tgt=p;} }
+      if(tgt){ const dir=Math.sign(tgt.x-k.x)||1; k.x+=dir*k.speed; }
+      k.wob+=0.15; k.y=GROUND_Y;
+    }
+    if(k.flash>0)k.flash--;
+    for(const p of players){
+      if(p.hp<=0)continue;
+      if(Math.hypot(p.x-k.x,(p.y-20)-(k.y-26))<k.r+p.r-4){
+        p.hp-=10; p.hurt=15; shake=6;
+        k.x-=Math.sign(p.x-k.x)*34;
+        beep(90,.15,'square',.07);
+        if(p.hp<=0){ p.hp=0; beep(60,.5,'sawtooth',.08); }
+      }
+    }
+  }
+  keysArr=keysArr.filter(k=>!k.dead);
+
+  if(mode!=='host' && players.every(p=>p.hp<=0)){ state='over'; beep(60,.8,'sawtooth',.09); }
+  if(mode==='host' && players.length>0 && players.every(p=>p.hp<=0)){ state='over'; beep(60,.8,'sawtooth',.09); }
+
+  for(const b of bgKeys){ b.x+=b.vx; b.y+=b.vy; b.rot+=b.vr; b.life--; if(b.fade<1)b.fade+=0.04; }
+  bgKeys=bgKeys.filter(b=>b.life>0 && b.x>-60);
+
+  for(const p of particles){p.x+=p.vx;p.y+=p.vy;p.life--;}
+  particles=particles.filter(p=>p.life>0);
+  if(shake>0)shake*=0.85;
+}
+
+function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+
+// ---------- ВИД (единый для хоста и клиента) ----------
+function buildView(){
+  if(mode!=='client'){
+    return { st:state, prep:prepLeft, wave:waveN, cur:currency, score, kills,
+      pl: players.map(p=>({i:p.idx,x:p.x,y:p.y,f:p.face,a:p.aim,w:p.walkT,g:p.onGround,h:p.hp,m:p.maxhp,c:p.cd})),
+      ks: keysArr, bl: bullets, bg: bgKeys };
+  }
+  // клиент: из снапшота, своего игрока — локальное предсказание
+  const s = lastSnap || {pl:[],ks:[],bl:[],bg:[],st:'lobby'};
+  const v = { st:s.st, prep:s.prep, wave:s.wave, cur:s.cur, score:s.score, kills:s.kills,
+    pl: (s.pl||[]).map(q=>({...q})), ks:(s.ks||[]).map(k=>({...k, wob:k.w||0})), bl:(s.bl||[]), bg:(s.bg||[]) };
+  const mine = players[net.seat];
+  const me = v.pl.find(q=>q.i===net.seat);
+  if(mine && me){ me.x=mine.x; me.y=mine.y; me.f=mine.face; me.a=mine.aim; me.w=mine.walkT; me.g=mine.onGround?1:0; me.c=mine.cd; }
+  return v;
+}
+
+// ---------- отрисовка ----------
+function draw(){
+  const v = buildView();
+  ctx.save();
+  if(shake>0.3) ctx.translate((Math.random()-.5)*shake,(Math.random()-.5)*shake);
+
+  ctx.fillStyle='#050514'; ctx.fillRect(-10,-10,W+20,H+20);
+  for(const s of stars){
+    s.tw+=0.03;
+    ctx.globalAlpha=0.4+0.6*Math.abs(Math.sin(s.tw));
+    ctx.fillStyle='#cfd8ff'; ctx.fillRect(s.x,s.y,s.s,s.s);
+  }
+  ctx.globalAlpha=1;
+
+  drawJupiter(W-160, H-140, 230);
+  for(const b of v.bg) drawBgKey(b);
+  drawGlass();
+
+  // пол корабля
+  ctx.fillStyle='#12182e'; ctx.fillRect(0,H-52,W,52);
+  ctx.fillStyle='#1c2547'; ctx.fillRect(0,H-56,W,6);
+  for(let x=0;x<W;x+=80){ ctx.fillStyle='#0d1330'; ctx.fillRect(x,H-52,3,52); }
+
+  // пули
+  for(const b of v.bl){
+    ctx.strokeStyle='#ffe27a'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.moveTo(b.x,b.y); ctx.lineTo(b.x-8,b.y); ctx.stroke();
+  }
+
+  for(const k of v.ks) drawKey(k);
+
+  for(const p of particles){
+    ctx.globalAlpha=Math.max(0,p.life)/25; ctx.fillStyle=p.c;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,7); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+
+  for(const p of v.pl){ if(p.h>0) drawAstronaut(p, v); }
+
+  ctx.restore();
+  drawHUD(v);
+}
+
+// ---------- стекло иллюминатора ----------
+function drawGlass(){
+  const top=16, bot=H-56;
+  const g=ctx.createLinearGradient(0,top,0,bot);
+  g.addColorStop(0,'rgba(150,190,255,0.10)');
+  g.addColorStop(.5,'rgba(150,190,255,0.03)');
+  g.addColorStop(1,'rgba(150,190,255,0.10)');
+  ctx.fillStyle=g; ctx.fillRect(0,top,W,bot-top);
+  ctx.fillStyle='rgba(255,255,255,0.05)';
+  ctx.beginPath(); ctx.moveTo(120,top); ctx.lineTo(220,top); ctx.lineTo(40,bot); ctx.lineTo(-60,bot); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(520,top); ctx.lineTo(580,top); ctx.lineTo(400,bot); ctx.lineTo(340,bot); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#1c2547';
+  for(let x=240;x<W;x+=240){ ctx.fillRect(x-5,top,10,bot-top); }
+  ctx.fillRect(0,top,W,6); ctx.fillRect(0,bot-6,W,6);
+  ctx.fillStyle='#4a567f';
+  for(let x=120;x<W;x+=240){
+    ctx.beginPath(); ctx.arc(x,top+3,3,0,7); ctx.fill();
+    ctx.beginPath(); ctx.arc(x,bot-3,3,0,7); ctx.fill();
+  }
+}
+
+function drawJupiter(cx,cy,R){
+  const g=ctx.createRadialGradient(cx-R*0.3,cy-R*0.3,R*0.1,cx,cy,R);
+  g.addColorStop(0,'#e8c48a'); g.addColorStop(.6,'#c68a4e'); g.addColorStop(1,'#6e4a2a');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(cx,cy,R,0,7); ctx.fill();
+  ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,R,0,7); ctx.clip();
+  const bands=['rgba(160,110,60,0.5)','rgba(230,200,150,0.35)','rgba(140,90,50,0.45)','rgba(235,190,130,0.3)','rgba(120,80,45,0.5)'];
+  for(let i=0;i<5;i++){
+    ctx.fillStyle=bands[i];
+    ctx.fillRect(cx-R, cy-R+ (i*2+0.6)*R/5.2, R*2, R*0.28);
+  }
+  ctx.fillStyle='rgba(200,70,45,0.75)';
+  ctx.beginPath(); ctx.ellipse(cx+R*0.3, cy+R*0.25, R*0.18, R*0.11, 0, 0, 7); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle='rgba(255,220,170,0.15)'; ctx.lineWidth=6;
+  ctx.beginPath(); ctx.arc(cx,cy,R+4,0,7); ctx.stroke();
+}
+
+// ---------- космонавт-человечек (ступни на полу, ноги снаружи тела) ----------
+function drawAstronaut(p, v){
+  ctx.save(); ctx.translate(p.x, p.y);
+  if(p.hurt>0 && Math.floor(p.hurt/3)%2===0) ctx.globalAlpha=0.4;
+  const f=p.f, g=p.g;
+
+  // тень на полу
+  ctx.fillStyle='rgba(0,0,0,0.4)';
+  ctx.beginPath(); ctx.ellipse(0,2,16,4,0,0,7); ctx.fill();
+
+  // РЮКЗАК — со стороны спины
+  ctx.fillStyle='#7d86a8'; ctx.strokeStyle='#5a6382'; ctx.lineWidth=2;
+  const bx = f===1 ? -24 : 6;
+  ctx.fillRect(bx, -34, 18, 22);
+  ctx.strokeRect(bx, -34, 18, 22);
+  ctx.fillStyle='#9aa5c5'; ctx.fillRect(bx+3, -30, 12, 4);
+
+  // НОГИ — от бёдер (-16) до пола (0), видны целиком
+  const swing = g ? Math.sin(p.w)*6 : 3;
+  ctx.strokeStyle='#dfe4f0'; ctx.lineWidth=7; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(-3,-16); ctx.lineTo(-3-swing,-2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(3,-16); ctx.lineTo(3+swing,-2); ctx.stroke();
+  // ботинки на полу
+  ctx.strokeStyle='#8a93b5'; ctx.lineWidth=8;
+  ctx.beginPath(); ctx.moveTo(-3-swing,-2); ctx.lineTo(-6-swing+f*3,-2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(3+swing,-2); ctx.lineTo(0+swing+f*3,-2); ctx.stroke();
+
+  // ТЕЛО — выше бёдер, ноги не перекрывает
+  ctx.fillStyle='#e8ecf5'; ctx.strokeStyle='#9aa5c5'; ctx.lineWidth=2;
+  ctx.beginPath();
+  ctx.moveTo(-9,-36); ctx.lineTo(9,-36); ctx.lineTo(7,-15); ctx.lineTo(-7,-15); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#ff8a5c'; ctx.fillRect(-4,-31,8,3);
+  ctx.fillStyle='#7fd4ff'; ctx.fillRect(-4,-25,8,3);
+
+  // ГОЛОВА-шлем
+  ctx.fillStyle='#e8ecf5';
+  ctx.beginPath(); ctx.arc(0,-44,10,0,7); ctx.fill(); ctx.stroke();
+  const ex=f*4;
+  ctx.fillStyle='#2a3560';
+  ctx.beginPath(); ctx.ellipse(ex,-44,6.5,5,0,0,7); ctx.fill();
+  ctx.fillStyle='#7fd4ff';
+  ctx.beginPath(); ctx.arc(ex-2*f,-45,2.5,0,7); ctx.fill();
+
+  // РУКИ + ОРУЖИЕ на высоте плеч; влево автомат не переворачивается
+  ctx.save();
+  ctx.translate(0,-27);
+  ctx.rotate(p.a);
+  if(Math.abs(p.a) > Math.PI/2) ctx.scale(1,-1);
+  ctx.fillStyle='#dfe4f0'; ctx.fillRect(0,-3,14,6);
+  ctx.fillStyle='#333a4d'; ctx.fillRect(8,-4,26,7);
+  ctx.fillStyle='#22283a'; ctx.fillRect(16,2,6,9);
+  ctx.fillStyle='#22283a'; ctx.fillRect(12,-8,10,4);
+  if(p.c > stats().rate-4){
+    ctx.fillStyle='#ffd66b';
+    ctx.beginPath(); ctx.arc(38,-1,6,0,7); ctx.fill();
+  }
+  ctx.restore();
+
+  // подпись игрока в сети
+  if(isOnline() && mode==='host' && p.i>0){
+    ctx.fillStyle='#7fd4ff'; ctx.font='11px sans-serif'; ctx.textAlign='center';
+    ctx.fillText('ИГРОК '+(p.i+1), 0, -60); ctx.textAlign='left';
+  }
+  if(isOnline() && mode==='client' && p.i===net.seat){
+    ctx.fillStyle='#7fff9f'; ctx.font='11px sans-serif'; ctx.textAlign='center';
+    ctx.fillText('ВЫ', 0, -60); ctx.textAlign='left';
+  }
+  ctx.restore();
+}
+
+function drawBgKey(b){
+  ctx.save();
+  ctx.globalAlpha = Math.min(b.f??b.fade, 0.85) * Math.min(1, (b.l??b.life)/60);
+  ctx.translate(b.x, b.y); ctx.rotate(b.r??b.rot); ctx.scale(b.s, b.s);
+  ctx.fillStyle='#8a6a10';
+  ctx.beginPath(); ctx.arc(0,-26,14,0,7); ctx.fill();
+  ctx.fillRect(-5,-4,10,32);
+  ctx.fillRect(0,20,16,6); ctx.fillRect(0,30,12,6);
+  ctx.fillStyle='#ff3333';
+  ctx.fillRect(-9,-31,5,4); ctx.fillRect(4,-31,5,4);
+  ctx.restore();
+  ctx.globalAlpha=1;
+}
+
+function drawKey(k){
+  const {x,r}=k;
+  const bob = (k.fl??k.falling) ? 0 : -Math.abs(Math.sin(k.wob??k.w??0))*4;
+  const cy = k.y - 26 + bob; // центр ключа, низ стоит на полу
+  ctx.save(); ctx.translate(x,cy); ctx.rotate(Math.sin(k.wob??k.w??0)*0.2);
+  ctx.fillStyle = (k.fz??k.flash)>0 ? '#ffffff' : '#d4a017';
+  ctx.strokeStyle='#8a6a10'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(0,-r*0.45,r*0.5,0,7); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = (k.fz??k.flash)>0 ? '#ffffff' : '#b8860b';
+  ctx.fillRect(-4,-r*0.05,8,r*1.05);
+  ctx.strokeRect(-4,-r*0.05,8,r*1.05);
+  ctx.fillRect(0, r*0.7, 10, 6);
+  ctx.fillRect(0, r*0.9, 7, 6);
+
+  const fr=r*0.5;
+  ctx.fillStyle='#ff2222';
+  ctx.beginPath(); ctx.moveTo(-fr*0.55,-fr*0.55); ctx.lineTo(-fr*0.05,-fr*0.25); ctx.lineTo(-fr*0.55,-fr*0.2); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(fr*0.55,-fr*0.55); ctx.lineTo(fr*0.05,-fr*0.25); ctx.lineTo(fr*0.55,-fr*0.2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#000';
+  ctx.fillRect(-fr*0.4,-fr*0.42,3,3); ctx.fillRect(fr*0.25,-fr*0.42,3,3);
+  ctx.fillStyle='#3a0000';
+  ctx.beginPath(); ctx.ellipse(0,fr*0.15,fr*0.5,fr*0.35,0,0,7); ctx.fill();
+  ctx.fillStyle='#fff';
+  for(let i=-2;i<=2;i++){
+    ctx.beginPath();
+    ctx.moveTo(i*fr*0.2-3,fr*0.15-fr*0.3);
+    ctx.lineTo(i*fr*0.2+3,fr*0.15-fr*0.3);
+    ctx.lineTo(i*fr*0.2,fr*0.15-fr*0.05);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(x-20,cy-r*1.6-14,40,6);
+  ctx.fillStyle= k.hp>50?'#5aff5a':(k.hp>25?'#ffd24a':'#ff4a4a');
+  ctx.fillRect(x-20,cy-r*1.6-14,40*(k.hp/k.maxhp),6);
+}
+
+// ---------- HUD ----------
+function drawHPBar(x,y,hp,maxhp,label){
+  ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(x,y,220,26);
+  ctx.fillStyle= hp>50?'#5aff5a':(hp>25?'#ffd24a':'#ff4a4a');
+  ctx.fillRect(x+2,y+2,216*(Math.max(0,hp)/maxhp),22);
+  ctx.fillStyle='#fff'; ctx.font='bold 14px sans-serif';
+  ctx.fillText(label+' '+Math.max(0,Math.round(hp))+'/'+maxhp, x+8, y+18);
+}
+
+function drawHUD(v){
+  if(state==='menu'){ drawMenu(); return; }
+  if(state==='net'){ drawNetMenu(); return; }
+  if(state==='lobby'){ drawLobby(v); return; }
+
+  const pl = v.pl||[];
+  if(mode==='local2' && pl.length>1){
+    drawHPBar(20,20,pl[0].h,pl[0].m,'ИГРОК 1:');
+    drawHPBar(W-240,84,pl[1].h,pl[1].m,'ИГРОК 2:');
+  } else if(pl.length>0){
+    drawHPBar(20,20,pl[0].h,pl[0].m,'КОСТЮМ:');
+  }
+
+  ctx.fillStyle='#fff'; ctx.font='bold 14px sans-serif';
+  ctx.textAlign='right';
+  ctx.fillText('ОЧКИ: '+v.score, W-20, 34);
+  ctx.fillStyle='#ffcf40';
+  ctx.fillText('🔑 Ключики: '+v.cur, W-20, 56);
+  ctx.fillStyle='#fff';
+  ctx.fillText('Оружие: '+weapons[cur].name, W-20, 78);
+  ctx.textAlign='left';
+
+  ctx.font='bold 18px sans-serif';
+  if(v.st==='prep'){
+    const t=Math.ceil(v.prep);
+    ctx.fillStyle = t<=10 ? '#ff5555' : '#ffd24a';
+    ctx.textAlign='center';
+    ctx.fillText('⚠ ДАТЧИКИ: ключи-мутанты вылетят из Юпитера через '+t+' с', W/2, 40);
+    ctx.font='13px sans-serif'; ctx.fillStyle='#9fb0ff';
+    const hint = mode==='local2'
+      ? 'P1: A/D + W, мышь — прицел/огонь   |   P2: ←/→ + ↑, L (зажать) — огонь'
+      : 'A/D — ходьба, Space/W — прыжок, мышь — прицел, ЛКМ (зажать) — огонь';
+    ctx.fillText(hint, W/2, 62);
+  } else if(v.st==='fight'){
+    ctx.fillStyle='#ff5555';
+    ctx.textAlign='center';
+    ctx.fillText('⚠ ВОЛНА '+v.wave+' — КЛЮЧИ-МУТАНТЫ НА КОРАБЛЕ! ('+(v.ks||[]).length+')', W/2, 40);
+  }
+  ctx.textAlign='left';
+
+  if(v.st==='shop') drawShop(v);
+
+  if(v.st==='over'){
+    ctx.fillStyle='rgba(0,0,20,0.72)'; ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center';
+    ctx.font='bold 40px sans-serif'; ctx.fillStyle='#ff5555';
+    ctx.fillText('ЭКИПАЖ ПОГИБ...', W/2, H/2-30);
+    ctx.font='20px sans-serif'; ctx.fillStyle='#fff';
+    ctx.fillText('Очки: '+v.score+'   Ключей уничтожено: '+v.kills+'   Волн пройдено: '+Math.max(0,v.wave-1), W/2, H/2+14);
+    ctx.fillStyle='#ffd24a';
+    ctx.fillText('Кликните, чтобы вернуться в меню', W/2, H/2+56);
+    ctx.textAlign='left';
+  }
+}
+
+// ---------- главное меню ----------
+function drawMenu(){
+  ctx.fillStyle='rgba(0,0,20,0.75)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#fff'; ctx.font='bold 36px sans-serif';
+  ctx.fillText('JUPITER INCIDENT', W/2, 120);
+  ctx.font='bold 20px sans-serif'; ctx.fillStyle='#7fd4ff';
+  ctx.fillText('Ключи-мутанты атакуют корабль «Ганимед-7»', W/2, 154);
+
+  menuButtons = [];
+  menuButton(W/2-220, 200, 440, 70, '🎮  ИГРАТЬ ОДНОМУ', 'A/D — ходьба, W/Space — прыжок, мышь — прицел и огонь', ()=>startLocalGame('single'));
+  menuButton(W/2-220, 286, 440, 70, '👥  ВДВОЁМ НА ОДНОМ ПК', 'P1: A/D + W + мышь   |   P2: ←/→ + ↑, L — огонь', ()=>startLocalGame('local2'));
+  menuButton(W/2-220, 372, 440, 70, '🌐  ИГРАТЬ ПО СЕТИ (ОНЛАЙН)', 'Комната с кодом: создайте или присоединитесь с другом', ()=>{ state='net'; });
+
+  ctx.fillStyle='#9fb0ff'; ctx.font='13px sans-serif';
+  ctx.fillText('За убитых ключей дают 🔑 ключики — между волнами покупайте оружие и улучшения.', W/2, 490);
+  ctx.textAlign='left';
+}
+
+function menuButton(x,y,w,h,t,s,act){
+  drawBtn(x,y,w,h,t,s);
+  menuButtons.push({x,y,w,h,act});
+}
+function drawBtn(x,y,w,h,t,s,enabled=true){
+  const hov = mouse.x>=x&&mouse.x<=x+w&&mouse.y>=y&&mouse.y<=y+h;
+  ctx.fillStyle = enabled ? (hov?'#2c3a70':'#1c2547') : '#131726';
+  ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle = enabled ? (hov?'#7fd4ff':'#3d4a80') : '#262c45';
+  ctx.lineWidth=2; ctx.strokeRect(x,y,w,h);
+  ctx.textAlign='center';
+  ctx.fillStyle = enabled ? '#fff' : '#667';
+  ctx.font='bold 20px sans-serif'; ctx.fillText(t, x+w/2, y+30);
+  ctx.font='13px sans-serif'; ctx.fillStyle = enabled ? '#9fb0ff' : '#556';
+  ctx.fillText(s, x+w/2, y+54);
+  ctx.textAlign='left';
+}
+
+// ---------- сетевое меню ----------
+function drawNetMenu(){
+  ctx.fillStyle='rgba(0,0,20,0.8)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#fff'; ctx.font='bold 30px sans-serif';
+  ctx.fillText('ИГРА ПО СЕТИ', W/2, 110);
+  ctx.font='14px sans-serif'; ctx.fillStyle='#9fb0ff';
+  ctx.fillText('Сервер-координатор: PeerJS Cloud (публичный), игровой трафик — напрямую между игроками.', W/2, 142);
+
+  netButtons = [];
+  ctx.fillStyle='#7fd4ff'; ctx.font='bold 18px sans-serif';
+  ctx.fillText('Создать комнату — на сколько игроков?', W/2, 200);
+  const counts=[[2,-260],[3,0],[4,260]];
+  for(const [n,dx] of counts){
+    const x=W/2+dx-70, y=220;
+    drawBtn(x,y,140,60,'👥 '+n, n===maxPlayers?'(выбрано)':'игроков', true);
+    netButtons.push({x,y,w:140,h:60,act:()=>{ maxPlayers=n; }});
+  }
+  const x0=W/2-110, y0=310;
+  drawBtn(x0,y0,220,64,'📶 СОЗДАТЬ','получить код комнаты', ()=>hostRoom(maxPlayers));
+
+  const y1=410;
+  drawBtn(W/2-160,y1,320,64,'🔑 ПРИСОЕДИНИТЬСЯ','ввести код комнаты друга', ()=>joinRoom());
+
+  ctx.fillStyle='#ffcf40'; ctx.font='13px sans-serif';
+  if(net.status) ctx.fillText(net.status, W/2, 510);
+  if(net.error) ctx.fillText('⚠ '+net.error, W/2, 532);
+  ctx.fillStyle='#556'; ctx.font='12px sans-serif';
+  ctx.fillText('Хост открывает комнату и жмёт «НАЧАТЬ» в лобби, остальные вводят код.', W/2, 556);
+  ctx.textAlign='left';
+}
+
+// ---------- лобби ----------
+function drawLobby(v){
+  ctx.fillStyle='rgba(0,0,20,0.8)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#fff'; ctx.font='bold 30px sans-serif';
+  ctx.fillText('ЛОББИ', W/2, 110);
+  ctx.fillStyle='#ffcf40'; ctx.font='bold 44px sans-serif';
+  ctx.fillText('КОД: '+net.code, W/2, 170);
+  ctx.font='14px sans-serif'; ctx.fillStyle='#9fb0ff';
+  ctx.fillText('Друг должен выбрать «ИГРАТЬ ПО СЕТИ» → «ПРИСОЕДИНИТЬСЯ» и ввести этот код.', W/2, 200);
+
+  ctx.fillStyle='#fff'; ctx.font='bold 18px sans-serif';
+  ctx.fillText('Игроки: '+players.length+' / '+maxPlayers, W/2, 250);
+  for(let i=0;i<maxPlayers;i++){
+    const y=270+i*36;
+    ctx.fillStyle = i<players.length ? '#5aff5a' : '#556';
+    ctx.fillText((i<players.length?'✔ Игрок '+(i+1)+(i===0?' (хост)':'') : '— свободный слот —'), W/2, y);
+  }
+
+  if(isHost()){
+    lobbyButtons = [];
+    const y=270+maxPlayers*36+20;
+    const can = players.length>=1;
+    drawBtn(W/2-160,y,320,64,'▶ НАЧАТЬ ИГРУ','волны начнутся для всех', can);
+    lobbyButtons.push({x:W/2-160,y,w:320,h:64,enabled:can,act:()=>startNetGame()});
+    const y2=y+80;
+    drawBtn(W/2-160,y2,320,50,'↩ Назад в меню','закрыть комнату', true, );
+    lobbyButtons.push({x:W/2-160,y:y2,w:320,h:50,act:()=>{ netDisconnect(); state='menu'; }});
+  } else {
+    ctx.fillStyle='#ffcf40'; ctx.font='14px sans-serif';
+    ctx.fillText('Ожидание, пока хост начнёт игру...', W/2, 480);
+  }
+  ctx.textAlign='left';
+}
+
+// ---------- магазин ----------
+function drawShop(v){
+  ctx.fillStyle='rgba(5,5,30,0.88)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#5aff5a'; ctx.font='bold 32px sans-serif';
+  ctx.fillText('ВОЛНА '+v.wave+' ЗАЧИЩЕНА!', W/2, 70);
+  ctx.fillStyle='#ffcf40'; ctx.font='bold 20px sans-serif';
+  ctx.fillText('🔑 Ключики: '+v.cur, W/2, 104);
+
+  shopButtons = [];
+  const bw=250, bh=64;
+  const cols=[80, 360, 640];
+  const rows=[150, 240];
+  const dmgCost=10+upg.dmg*5, rateCost=10+upg.rate*5;
+
+  const defs = [
+    {x:cols[0], y:rows[0], t:'ДРОБОВИК', s: owned.shotgun ? (cur==='shotgun'?'В руках (выбран)':'ВЫБРАТЬ') : 'Цена: 15 🔑', cost: owned.shotgun?0:15, id:'shotgun'},
+    {x:cols[1], y:rows[0], t:'ПУЛЕМЁТ', s: owned.minigun ? (cur==='minigun'?'В руках (выбран)':'ВЫБРАТЬ') : 'Цена: 30 🔑', cost: owned.minigun?0:30, id:'minigun'},
+    {x:cols[2], y:rows[0], t:'УРОН +5', s:'Цена: '+dmgCost+' 🔑 (уровень '+upg.dmg+')', cost:dmgCost, id:'dmg'},
+    {x:cols[0], y:rows[1], t:'СКОРОСТРЕЛЬНОСТЬ +12%', s:'Цена: '+rateCost+' 🔑 (уровень '+upg.rate+')', cost:rateCost, id:'rate'},
+    {x:cols[1], y:rows[1], t:'РЕМОНТ КОСТЮМОВ +50', s:'Цена: 8 🔑 (всей команде)', cost:8, id:'repair'},
+  ];
+  for(const d of defs){
+    const afford = v.cur>=d.cost;
+    drawBtn(d.x,d.y,bw,bh,d.t,d.s,afford);
+    shopButtons.push({x:d.x,y:d.y,w:bw,h:bh,enabled:afford,act:()=>{
+      if(mode==='client') clientBuy(d.id); else buyItem(d.id);
+    }});
+  }
+
+  const nx=W/2-190, ny=430;
+  drawBtn(nx,ny,380,64,'▶ НАЧАТЬ ВОЛНУ '+(v.wave+1), 'Ключей придёт ещё больше', true);
+  shopButtons.push({x:nx,y:ny,w:380,h:64,act:()=>{
+    if(mode==='client') clientBuy('start'); else startWave();
+  }});
+
+  ctx.textAlign='left';
+}
+
+// ---------- звук ----------
+let AC = null;
+function beep(freq, dur, type='square', vol=0.05){
+  try{
+    if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type=type; o.frequency.value=freq; g.gain.value=vol;
+    o.connect(g); g.connect(AC.destination);
+    o.start(); g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+    o.stop(AC.currentTime+dur);
+  }catch(e){}
+}
+
+// ---------- цикл ----------
+let lastT = 0;
+function loop(t){
+  const dt = t - lastT; lastT = t;
+  update();
+
+  // сетевой обмен
+  if(isHost()) { snapAcc+=dt; if(snapAcc>50){ snapAcc=0; hostBroadcast(); } }
+  if(mode==='client'){ sendAcc+=dt; if(sendAcc>50){ sendAcc=0; clientSendInput(); } }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
