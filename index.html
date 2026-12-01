@@ -43,10 +43,11 @@ const weapons = {
 };
 let owned = { auto:true, shotgun:false, minigun:false };
 let cur = 'auto';
-let upg = { dmg:0, rate:0 };
+let upg = { dmg:0, rate:0, turbo:false };   // turbo — разгон автомата за 4 ключика
 function stats(){
+  const base = cur==='auto' ? weapons.auto.rate * (upg.turbo ? 0.6 : 1) : weapons[cur].rate;
   return {
-    rate: Math.max(8, weapons[cur].rate * (1 - upg.rate*0.12)),
+    rate: Math.max(8, base * (1 - upg.rate*0.12)),
     dmg: weapons[cur].dmg + upg.dmg*5,
     pellets: weapons[cur].pellets,
     spread: weapons[cur].spread
@@ -68,7 +69,10 @@ cv.addEventListener('mousedown', ()=>{
   if(state==='menu'){ clickIn(menuButtons); return; }
   if(state==='net'){ clickIn(netButtons); return; }
   if(state==='lobby'){ if(isHost()) clickIn(lobbyButtons); return; }
-  if(state==='over'){ if(mode!=='client'){ state='menu'; netDisconnect(); } return; }
+  if(state==='over'){
+    if(mode==='client'){ netDisconnect(); net.error='Игра окончена. Создайте или присоединитесь к комнате заново.'; state='net'; return; }
+    state='menu'; netDisconnect(); return;
+  }
   if(state==='shop'){ if(mode==='client'){ clickIn(shopButtons); } else clickIn(shopButtons); return; }
   mouse.down=true;
 });
@@ -155,13 +159,17 @@ function joinRoom(){
   if(typeof Peer === 'undefined'){ net.error='Нет интернета: серверная библиотека (PeerJS) не загрузилась.'; state='net'; return; }
   net.peer = new Peer();
   net.peer.on('open', ()=>{
-    const conn = net.peer.connect(peerId(code), {reliable:false});
+    const conn = net.peer.connect(peerId(code)); // надёжный канал
     net.conns=[{seat:-1, conn}];
     conn.on('open', ()=>{ conn.send({t:'hi'}); });
     conn.on('data', d=>{
       if(d.t==='welcome'){ net.seat=d.seat; net.ready=true; players=[makePlayer(d.seat, W/2-120+d.seat*120)]; state='lobby'; net.status='Вы в комнате '+code; }
       else if(d.t==='full'){ net.error='Комната заполнена.'; state='net'; }
-      else if(d.t==='s'){ lastSnap = d; applyFx(d.fx||[]); }
+      else if(d.t==='s'){
+        lastSnap = d;
+        if(d.wpn){ owned=d.wpn.o; cur=d.wpn.c; upg=d.wpn.u; } // синхронизация оружия
+        applyFx(d.fx||[]);
+      }
     });
     conn.on('close', ()=>{ if(state!=='menu'){ net.error='Соединение с хостом потеряно.'; state='net'; } });
   });
@@ -185,6 +193,7 @@ let snapAcc = 0;
 function hostBroadcast(){
   if(mode!=='host') return;
   const snap = { t:'s', st:state, prep:prepLeft, wave:waveN, cur:currency, score, kills,
+    wpn:{o:owned, c:cur, u:upg},
     pl: players.map(p=>({i:p.idx,x:Math.round(p.x),y:Math.round(p.y),f:p.face,a:+p.aim.toFixed(2),w:+p.walkT.toFixed(1),g:p.onGround?1:0,h:p.hp,m:p.maxhp,c:p.cd})),
     ks: keysArr.map(k=>({x:Math.round(k.x),y:Math.round(k.y),fl:k.falling?1:0,hp:k.hp,fz:k.flash,w:+k.wob.toFixed(2)})),
     bl: bullets.map(b=>({x:Math.round(b.x),y:Math.round(b.y)})),
@@ -222,7 +231,7 @@ function startNetGame(){
 }
 function resetRoundState(){
   bullets=[]; keysArr=[]; particles=[]; bgKeys=[]; netFx=[]; lastFxId=0;
-  owned={auto:true,shotgun:false,minigun:false}; cur='auto'; upg={dmg:0,rate:0};
+  owned={auto:true,shotgun:false,minigun:false}; cur='auto'; upg={dmg:0,rate:0,turbo:false};
   for(const p of players){ p.hp=100; p.maxhp=100; p.x=W/2-120+p.idx*120; p.y=GROUND_Y; p.vy=0; p.onGround=true; p.cd=0; p.hurt=0; }
 }
 
@@ -296,6 +305,7 @@ function buyItem(id){
   else if(id==='minigun'){ if(!owned.minigun){ if(currency>=30){currency-=30;owned.minigun=true;cur='minigun';} } else cur='minigun'; }
   else if(id==='dmg'){ const c=10+upg.dmg*5; if(currency>=c){currency-=c;upg.dmg++;} }
   else if(id==='rate'){ const c=10+upg.rate*5; if(currency>=c){currency-=c;upg.rate++;} }
+  else if(id==='turbo'){ if(!upg.turbo && currency>=4){currency-=4;upg.turbo=true;} }
   else if(id==='repair'){ if(currency>=8 && players.some(p=>p.hp<p.maxhp)){currency-=8; for(const p of players) p.hp=Math.min(p.maxhp,p.hp+50);} }
   else if(id==='start'){ startWave(); }
 }
@@ -643,7 +653,7 @@ function drawKey(k){
 
   ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(x-20,cy-r*1.6-14,40,6);
   ctx.fillStyle= k.hp>50?'#5aff5a':(k.hp>25?'#ffd24a':'#ff4a4a');
-  ctx.fillRect(x-20,cy-r*1.6-14,40*(k.hp/k.maxhp),6);
+  ctx.fillRect(x-20,cy-r*1.6-14,40*(k.hp/(k.maxhp||100)),6);
 }
 
 // ---------- HUD ----------
@@ -834,10 +844,12 @@ function drawShop(v){
     {x:cols[1], y:rows[0], t:'ПУЛЕМЁТ', s: owned.minigun ? (cur==='minigun'?'В руках (выбран)':'ВЫБРАТЬ') : 'Цена: 30 🔑', cost: owned.minigun?0:30, id:'minigun'},
     {x:cols[2], y:rows[0], t:'УРОН +5', s:'Цена: '+dmgCost+' 🔑 (уровень '+upg.dmg+')', cost:dmgCost, id:'dmg'},
     {x:cols[0], y:rows[1], t:'СКОРОСТРЕЛЬНОСТЬ +12%', s:'Цена: '+rateCost+' 🔑 (уровень '+upg.rate+')', cost:rateCost, id:'rate'},
+    {x:cols[2], y:rows[1], t:'РАЗГОН АВТОМАТА +67%', s: upg.turbo ? 'Куплено ✔' : 'Цена: 4 🔑 — дешёвый буст на старте', cost:4, id:'turbo', done:()=>upg.turbo},
     {x:cols[1], y:rows[1], t:'РЕМОНТ КОСТЮМОВ +50', s:'Цена: 8 🔑 (всей команде)', cost:8, id:'repair'},
   ];
   for(const d of defs){
-    const afford = v.cur>=d.cost;
+    const bought = d.done && d.done();
+    const afford = !bought && v.cur>=d.cost;
     drawBtn(d.x,d.y,bw,bh,d.t,d.s,afford);
     shopButtons.push({x:d.x,y:d.y,w:bw,h:bh,enabled:afford,act:()=>{
       if(mode==='client') clientBuy(d.id); else buyItem(d.id);
